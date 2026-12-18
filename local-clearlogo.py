@@ -1,14 +1,13 @@
 # --- Imports ---
 import json
 import sys
-import plexapi
 import os
 import time
 import argparse
 
-from plexapi.server import PlexServer
-from plexapi.exceptions import NotFound, BadRequest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from plex_artwork import (ARTWORK, ERRORS, connect_plex, error_message, seasons_for, has_artwork,
+                          parse_source, describe_target, warn_experimental, upload_artwork)
 
 # --- Configuration ---
 CONFIG_FILE = 'config.json'            # JSON file containing Plex URL and Token
@@ -24,7 +23,7 @@ def load_config():
             config_data = json.load(f)
         plex_url = config_data.get('plex_url')
         plex_token = config_data.get('plex_token')
-        if not plex_url or not plex_token or plex_token == 'YOUR_plex_token_HERE':
+        if not plex_url or not plex_token or plex_token.upper().startswith('YOUR_'):
              print(f"[!] Error: Ensure 'plex_url' and 'plex_token' are correctly set in '{CONFIG_FILE}'.")
              return None, None
         return plex_url, plex_token
@@ -38,18 +37,6 @@ def load_config():
         print(f"[!] An unexpected error occurred reading config: {e}")
         return None, None
 
-def connect_plex(url, token):
-    """Connects to the Plex server."""
-    try:
-        print(f"\nAttempting to connect to Plex server at {url}...")
-        plex = PlexServer(url, token, timeout=30)
-        print(f"[+] Successfully connected to Plex server: {plex.friendlyName} (Version: {plex.version})")
-        return plex
-    except Exception as e:
-        print(f"[!] Error connecting to Plex server: {e}")
-        print("[!] Check URL, token, server status, and network connection.")
-        return None
-
 def parse_args():
     parser = argparse.ArgumentParser(description="Plex ClearLogo Updater")
     parser.add_argument('--verbose', '-v', action='store_true', help='Enable verbose output')
@@ -58,108 +45,143 @@ def parse_args():
     parser.add_argument('--dry-run', '-d', action='store_true', help='Dry run (no changes will be made)')
     parser.add_argument('--clear-mapping', '-c', action='store_true', help=f'Clear the current mapping file ({MAPPING_FILE})')
     parser.add_argument('--max-results', '-m', type=int, default=30, help='Maximum number of search results in search mode (default: 30)')
+    parser.add_argument('--include-seasons', action='store_true', help='Also process TV seasons (clearLogo by default)')
+    parser.add_argument('--season-artwork', action='append', choices=ARTWORK, help='Season artwork type; repeat for multiple types (implies --include-seasons)')
+    specials = parser.add_mutually_exclusive_group()
+    specials.add_argument('--skip-specials', dest='skip_specials', action='store_true', default=True, help='Exclude season 0 (default)')
+    specials.add_argument('--include-specials', dest='skip_specials', action='store_false', help='Include season 0')
     return parser.parse_args()
 
-def process_item(item, section, location_map, upload_all, dry_run, verbose, stats):
-    """Process a single item: match local folder, find logo, and upload."""
-    try:
-        has_logo = False
-        for image in item.images:
-            if image.type == 'clearLogo':
-                has_logo = True
-                break
+# Fork-specific names. Only an explicit poster selection enables native Season01.jpg.
+SEASON_SUFFIXES = {
+    'clearLogo': ('clearlogo', 'logo'),
+    'poster': ('poster',),
+    'art': ('background', 'art'),
+    'squareArt': ('square', 'squareart'),
+    'banner': ('banner',),
+}
 
-        # Only skip if not --all and logo exists
-        if has_logo and not upload_all:
-            if verbose:
-                print(f"  [!] Logo already exists for: {item.title}")
-            return stats
 
-        if section.type == 'movie':
-            media_parts = item.media[0].parts
-            if not media_parts:
-                return stats
-            remote_path = media_parts[0].file
-            item_folder = Path(os.path.dirname(remote_path))
-        elif section.type == 'show':
-            if not item.locations:
-                return stats
-            # Use the first location as the show folder
-            remote_path = item.locations[0]
-            item_folder = Path(remote_path)
-        else:
-            return stats
+def remote_path(value):
+    # Plex and this script may run on different operating systems.
+    return PureWindowsPath(value) if '\\' in value or (len(value) > 1 and value[1] == ':') else PurePosixPath(value)
 
-        # Determine which mapped Plex location this item belongs to
-        matched_location = None
-        for plex_location_key in location_map:
-            if remote_path.startswith(plex_location_key):
-                matched_location = plex_location_key
-                break
 
-        if not matched_location:
-            if verbose:
-                print(f"  [!] Could not match remote path for item: {item.title}")
-            return stats
-
-        item_folder = Path(os.path.dirname(remote_path))
+def mapped_folder(folder, location_map):
+    for key in sorted(location_map, key=len, reverse=True):
         try:
-            relative_folder = item_folder.relative_to(matched_location)
-            if str(relative_folder) == '.' or relative_folder == Path('.'):
-                # fallback to using last folder name from full path
-                # fallback to using last folder name from full path
-                relative_folder = Path(remote_path).name
-                relative_folder = Path(relative_folder)
+            relative = folder.relative_to(remote_path(key))
         except ValueError:
-            if verbose:
-                print(f"  [!] Could not calculate relative path for: {item.title}")
-            return stats
-        local_base = Path(location_map[matched_location])
-        local_folder = local_base / relative_folder
+            continue
+        return Path(location_map[key]).joinpath(*relative.parts)
+    return None
 
-        # === LOOK FOR SUPPORTED LOGO FILES ===
-        supported_prefixes = ['logo', 'clearlogo']
-        supported_extensions = ['.png', '.jpg']
-        logo_path = None
-        for prefix in supported_prefixes:
-            for ext in supported_extensions:
-                candidate = local_folder / f"{prefix}{ext}"
-                if candidate.exists():
-                    logo_path = candidate
-                    break
-            if logo_path:
-                break
 
-        if logo_path is not None and logo_path.exists():
-            stats["matched"] += 1
-            if dry_run:
-                if verbose:
-                    print(f" [DRY RUN] Would upload logo for: {item.title} from {logo_path}")
-            else:
-                try:
-                    item.uploadLogo(filepath=logo_path)
-                    if verbose:
-                        print(f"  [+] Uploaded logo for: {item.title}")
-                    time.sleep(UPLOAD_DELAY)
-                except BadRequest as e:
-                    print(f"\n  [!] Error applying logo for Item: {item.title} → Filepath: {logo_path}:\n {e}")
-                except AttributeError as e:
-                    if 'uploadLogo' in str(e):
-                        item_type = getattr(item, 'type', 'item')
-                        print(f"\n  [!] *** Failed: It seems '{item_type}' objects might not support '.uploadLogo()' in your plexapi version. ***")
-                    else:
-                        print(f"\n  [!] Error during upload for Item: {item.title} → Filepath: {logo_path}:\n {e}")
-                except Exception as e:
-                    print(f"\n  [!] Upload failed for → Item: {item.title} → Filepath: {logo_path}:\n {e}")
-                else:
-                    stats["uploaded"] += 1
-        else:
-            if verbose:
-                print(f"\n  [!] No supported logo files found for: {item.title}")
-    except Exception as e:
+def episode_folders(season):
+    for episode in season.episodes():
+        for media in episode.media:
+            for part in media.parts:
+                if part.file:
+                    yield remote_path(part.file).parent
+
+
+def season_folders(show, season, location_map):
+    """Try actual episode folders first, then conventional folders and show roots."""
+    folders = []
+    try:
+        for remote in episode_folders(season):
+            local = mapped_folder(remote, location_map)
+            if local and local.is_dir() and local not in folders:
+                folders.append(local)
+    except Exception as error:
+        print(f"[!] Could not read season episodes: {error_message(error, show._server)}")
+    roots = [mapped_folder(remote_path(location), location_map) for location in show.locations]
+    names = [f'Season {season.index:02d}', f'Season{season.index:02d}', f'Season {season.index}']
+    if season.index == 0:
+        names.append('Specials')
+    for root in roots:
+        if root is not None:
+            folders.extend(root / name for name in names)
+            folders.append(root)
+    return list(dict.fromkeys(folders))
+
+
+def find_image(folders, prefixes):
+    for folder in folders:
+        for prefix in prefixes:
+            for ext in ('.png', '.jpg', '.jpeg'):
+                candidate = folder / f'{prefix}{ext}'
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def process_artwork(item, kind, path, upload_all, dry_run, verbose, stats):
+    if path is None:
         if verbose:
-            print(f"\n  [!] Error processing item: {item.title} → {e}")
+            print(f'  [!] No {kind} file found for {item.title}')
+        return
+    try:
+        if not upload_all and has_artwork(item, kind):
+            if verbose:
+                print(f'  [!] {kind} already exists for {item.title} (ratingKey={item.ratingKey})')
+            return
+        source = parse_source(str(path))
+        stats['matched'] += 1
+        if dry_run:
+            print('[DRY RUN] Would upload ' + describe_target(item, kind, source))
+            warn_experimental(item, kind)
+        else:
+            result = upload_artwork(item, kind, source)
+            stats[result] = stats.get(result, 0) + 1
+            time.sleep(UPLOAD_DELAY)
+    except Exception as error:
+        stats['failed'] = stats.get('failed', 0) + 1
+        print(f'  [!] Artwork processing failed: {error_message(error, item._server)}')
+
+
+def process_item(item, section, location_map, upload_all, dry_run, verbose, stats,
+                 season_artwork=(), skip_specials=True):
+    """Process the original show/movie logo independently of optional season artwork."""
+    try:
+        if section.type == 'movie':
+            remote = remote_path(item.media[0].parts[0].file).parent
+            folders = [mapped_folder(remote, location_map)]
+        elif section.type == 'show':
+            folders = [mapped_folder(remote_path(location), location_map) for location in item.locations]
+        else:
+            return stats
+        path = find_image([folder for folder in folders if folder is not None], ('logo', 'clearlogo'))
+        process_artwork(item, 'clearLogo', path, upload_all, dry_run, verbose, stats)
+    except Exception as error:
+        stats['failed'] = stats.get('failed', 0) + 1
+        print(f'  [!] Item processing failed: {error_message(error, item._server)}')
+    if section.type == 'show' and season_artwork:
+        try:
+            seasons = seasons_for(item, include_specials=not skip_specials)
+        except ERRORS as error:
+            stats['failed'] = stats.get('failed', 0) + 1
+            print(f'  [!] Could not list seasons: {error_message(error, item._server)}')
+            return stats
+        for season in seasons:
+            stats['seasons'] = stats.get('seasons', 0) + 1
+            try:
+                folders = season_folders(item, season, location_map)
+                prefix = f'Season{season.index:02d}'
+                for kind in season_artwork:
+                    names = [f'{prefix}-{suffix}' for suffix in SEASON_SUFFIXES[kind]]
+                    path = find_image(folders, names)
+                    if path is None and kind == 'poster':
+                        native = [prefix]
+                        if season.index == 0:
+                            native.append('season-specials-poster')
+                        path = find_image(folders, native)
+                    process_artwork(season, kind, path, upload_all, dry_run, verbose, stats)
+            except ERRORS as error:
+                stats['failed'] = stats.get('failed', 0) + 1
+                print(f'  [!] Season {season.index} processing failed: {error_message(error, item._server)}')
     return stats
+
 
 # search mode functions
 def search_titles(plex, query, max_results=30):
@@ -232,7 +254,7 @@ def main(stats=None):
         print(f"  [+] Clear mapping (-c, --clear-mapping): {clear_mapping}")
         print(f"  [+] Max results (-m, --max-results): {args.max_results}")
 
-    if clear_mapping:
+    if clear_mapping and not dry_run:
         if Path(MAPPING_FILE).exists():
             try:
                 os.remove(MAPPING_FILE)
@@ -247,6 +269,23 @@ def main(stats=None):
 
     plex = connect_plex(plex_url, plex_token)
     if not plex: sys.exit(1)
+
+    try:
+        run(plex, args, stats)
+    except ERRORS as error:
+        print(f"[!] Plex operation failed: {error_message(error, plex)}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nOperation cancelled by user.")
+
+
+def run(plex, args, stats):
+    verbose = args.verbose or args.search
+    upload_all = args.all or args.search
+    search_mode = args.search
+    dry_run = args.dry_run
+    clear_mapping = args.clear_mapping
+    season_artwork = tuple(dict.fromkeys(args.season_artwork or (["clearLogo"] if args.include_seasons else [])))
 
     if Path(MAPPING_FILE).exists() and not clear_mapping:
         with open(MAPPING_FILE, 'r', encoding='utf-8') as f:
@@ -275,14 +314,15 @@ def main(stats=None):
 
                 location_map[plex_location] = str(local_path)
 
-        # Save mappings
-        with open(MAPPING_FILE, 'w', encoding='utf-8') as f:
-            json.dump(location_map, f, indent=2)
+        # A dry run must not change the local mapping either.
+        if not dry_run:
+            with open(MAPPING_FILE, 'w', encoding='utf-8') as f:
+                json.dump(location_map, f, indent=2)
             print(f"\n[+] Saved mappings to {MAPPING_FILE}")
 
     # === PROCESS ITEMS ===
     if stats is None:
-        stats = {"total":0, "matched":0, "uploaded":0}
+        stats = {"total": 0, "seasons": 0, "matched": 0, "uploaded": 0, "accepted_not_visible": 0, "failed": 0}
     displaySummary = False # will be set True at end of single or bulk mode
 
     # sort the mapping by key length (descending) to match longer paths first
@@ -299,7 +339,7 @@ def main(stats=None):
             selected_section = next(s for s in plex.library.sections() if s.type == results[0]['type'] and s.title == results[0]['library'])
             stats["total"] += 1
             print(f"\nSelected: {selected_item.title} ({getattr(selected_item, 'year', '')})")
-            stats = process_item(selected_item, selected_section, location_map, upload_all, dry_run, verbose, stats)
+            stats = process_item(selected_item, selected_section, location_map, upload_all, dry_run, verbose, stats, season_artwork, args.skip_specials)
         else:
             choice = select_from_results(results, allow_all=True)
             if choice == 'ALL':
@@ -314,7 +354,7 @@ def main(stats=None):
                         continue
                     stats["total"] += 1
                     print(f"\nSelected: {selected_item.title} ({getattr(selected_item, 'year', '')})")
-                    stats = process_item(selected_item, selected_section, location_map, upload_all, dry_run, verbose, stats)
+                    stats = process_item(selected_item, selected_section, location_map, upload_all, dry_run, verbose, stats, season_artwork, args.skip_specials)
             elif choice is None:
                 print("[!] No item selected.")
             else:
@@ -328,12 +368,12 @@ def main(stats=None):
                 stats["total"] += 1
                 if selected_item and selected_section:
                     print(f"\nSelected: {selected_item.title} ({getattr(selected_item, 'year', '')})")
-                    stats = process_item(selected_item, selected_section, location_map, upload_all, dry_run, verbose, stats)
+                    stats = process_item(selected_item, selected_section, location_map, upload_all, dry_run, verbose, stats, season_artwork, args.skip_specials)
                 else:
                     print("[!] No item selected.")
 
         # Prompt if the user wants to update another logo
-        again = input("\nDo you want to update another ClearLogo? (y/n): ").strip().lower()
+        again = input("\nDo you want to update another artwork? (y/n): ").strip().lower()
         if again == "y":
             main(stats)  # Pass stats to next call
         else:
@@ -355,7 +395,7 @@ def main(stats=None):
                 if not verbose:
                     print(f"\r  Progress: {idx}/{num_items} items", end='', flush=True)
                 stats["total"] += 1
-                stats = process_item(item, section, location_map, upload_all, dry_run, verbose, stats)
+                stats = process_item(item, section, location_map, upload_all, dry_run, verbose, stats, season_artwork, args.skip_specials)
             if not verbose:
                 print()  # Newline after progress for this library
         displaySummary = True
@@ -364,7 +404,11 @@ def main(stats=None):
     if displaySummary:
         print("\n=== SUMMARY ===")
         print("Total items scanned:".ljust(30, ' ') + f"{stats['total']}")
-        print("Logos uploaded:".ljust(30, ' ') + f"{stats['uploaded']} of {stats['matched']} matched logos")
+        print(f"Seasons scanned: {stats['seasons']}")
+        print(f"Matched artwork files: {stats['matched']}")
+        print(f"uploaded: {stats['uploaded']} (metadata change observed, not client visibility)")
+        print(f"accepted_not_visible: {stats['accepted_not_visible']}")
+        print(f"failed: {stats['failed']}")
         if dry_run:
             print('[DRY RUN] No changes made')
         print("\n--- Script Finished ---")

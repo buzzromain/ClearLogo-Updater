@@ -1,10 +1,9 @@
 # --- Imports ---
 import json
 import sys
-import plexapi
-
-from plexapi.server import PlexServer
-from plexapi.exceptions import NotFound, BadRequest
+from plex_artwork import (connect_plex, error_message, select_targets, select_artwork,
+                          parse_source, describe_target, warn_experimental, upload_artwork,
+                          lock_artwork, ERRORS)
 
 # --- Configuration ---
 CONFIG_FILE = 'config.json'
@@ -19,7 +18,7 @@ def load_config():
             config_data = json.load(f)
         plex_url = config_data.get('plex_url')
         plex_token = config_data.get('plex_token')
-        if not plex_url or not plex_token or plex_token == 'YOUR_PLEX_TOKEN_HERE':
+        if not plex_url or not plex_token or plex_token.upper().startswith('YOUR_'):
              print(f"Error: Ensure 'plex_url' and 'plex_token' are correctly set in {CONFIG_FILE}.")
              return None, None
         return plex_url, plex_token
@@ -33,18 +32,6 @@ def load_config():
         print(f"An unexpected error occurred reading config: {e}")
         return None, None
 
-def connect_plex(url, token):
-    """Connects to the Plex server."""
-    try:
-        print(f"Attempting to connect to Plex server at {url}...")
-        plex = PlexServer(url, token, timeout=30)
-        print(f"Successfully connected to Plex server: {plex.friendlyName} (Version: {plex.version})")
-        return plex
-    except Exception as e:
-        print(f"\nError connecting to Plex server: {e}")
-        print("Check URL, token, server status, and network connection.")
-        return None
-
 # --- THIS FUNCTION IS UPDATED (Uses MAX_SEARCH_RESULTS_DISPLAY) ---
 def find_and_confirm_item(plex):
     """Gets item name, searches ALL relevant libraries, allows selection from multiple results, proceeds directly after list selection."""
@@ -54,7 +41,7 @@ def find_and_confirm_item(plex):
             print("Error: No Movie or TV Show libraries found on the server.")
             return None
     except Exception as e:
-        print(f"Error fetching library sections: {e}")
+        print(f"Error fetching library sections: {error_message(e, plex)}")
         return None
 
     while True:
@@ -78,7 +65,7 @@ def find_and_confirm_item(plex):
                     results_in_section = section.search(**search_kwargs)
                     all_results.extend(results_in_section)
                 except Exception as e:
-                    print(f"Warning: Error searching library '{section.title}': {e}")
+                    print(f"Warning: Error searching library '{section.title}': {error_message(e, plex)}")
                     continue
             print("Search complete.")
 
@@ -153,7 +140,7 @@ def find_and_confirm_item(plex):
             print("\nOperation cancelled by user.")
             return None
         except Exception as e:
-            print(f"An unexpected error occurred: {e}")
+            print(f"An unexpected error occurred: {error_message(e, plex)}")
             if not ask_try_again("try again"): return None
             continue
 
@@ -167,39 +154,46 @@ def ask_try_again(action="try again"):
         print("Please enter 'y' or 'n'.")
 
 def update_logo(item):
-    """Asks for logo URL and applies it using item.uploadLogo(). Returns True on success, False otherwise."""
-    while True:
-        try:
-            logo_url = input(f"Enter the URL for the logo image for '{item.title}' (or press Enter to cancel): ").strip()
-            if not logo_url: print("Logo update cancelled."); return False
-            if not logo_url.lower().startswith(('http://', 'https://')):
-                 print("Invalid URL format."); continue
-
-            print(f"Applying logo from {logo_url} to '{item.title}'...")
-            item.uploadLogo(url=logo_url)
-            print(f"Logo for '{item.title}' update command sent successfully!")
-            return True
-
-        except BadRequest as e:
-            print(f"\nError applying logo: {e}")
-            print("Check URL, image format, and server accessibility.")
-            if not ask_try_again("try a different URL"): return False
-
-        except AttributeError as e:
-             if 'uploadLogo' in str(e):
-                 item_type = getattr(item, 'type', 'item')
-                 print(f"\n*** Failed: It seems '{item_type}' objects might not support '.uploadLogo()' in your plexapi version. ***")
-             else:
-                 print(f"\nError during upload: {e}")
-             return False
-
-        except KeyboardInterrupt:
-            print("\nOperation cancelled by user.")
+    """Select artwork and upload to the chosen movie, show or seasons."""
+    try:
+        targets = select_targets(item)
+        if not targets:
             return False
-
-        except Exception as e:
-            print(f"\nAn unexpected error occurred during logo upload: {e}")
-            if not ask_try_again("try applying the logo again"): return False
+        kind = select_artwork()
+        if kind is None:
+            return False
+        while True:
+            value = input("Enter image URL or local PNG/JPEG path (Enter to cancel): ").strip()
+            if not value:
+                return False
+            try:
+                source = parse_source(value)
+                break
+            except (ValueError, OSError) as error:
+                print(f"Invalid source: {error_message(error, item._server)}")
+        print("\nTargets:")
+        for target in targets:
+            print(describe_target(target, kind, source))
+            warn_experimental(target, kind)
+        if not ask_try_again("send these artwork updates"):
+            return False
+        stats = {"uploaded": 0, "accepted_not_visible": 0, "failed": 0}
+        accepted = []
+        for target in targets:
+            result = upload_artwork(target, kind, source)
+            stats[result] += 1
+            if result != "failed":
+                accepted.append(target)
+        if accepted and ask_try_again("lock this artwork field on accepted targets"):
+            for target in accepted:
+                lock_artwork(target, kind)
+        print("Results: " + ", ".join(f"{key}={value}" for key, value in stats.items()))
+        return bool(accepted)
+    except KeyboardInterrupt:
+        print("\nOperation cancelled by user.")
+    except ERRORS as error:
+        print(f"Artwork update failed: {error_message(error, item._server)}")
+    return False
 
 
 def main():
@@ -221,10 +215,10 @@ def main():
 
         success = update_logo(item)
         if success:
-            print(f"\nLogo updated successfully for '{item.title}'.")
-            if not ask_try_again("update another logo"): break
+            print(f"\nArtwork request accepted for '{item.title}'.")
+            if not ask_try_again("update another artwork"): break
         else:
-            print(f"\nLogo update did not complete for '{item.title}'.")
+            print(f"\nArtwork update did not complete for '{item.title}'.")
             if not ask_try_again("try another update"): break
 
     print("\n--- Script Finished ---")

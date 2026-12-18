@@ -1,1 +1,2 @@
-plexapi
+plexapi>=4.18.3
+defusedxml>=0.7.1
